@@ -173,7 +173,27 @@ def get_waypoints(block_world, bin_world):
     above_bin[2] = bin_world[2] + 0.1
     
     return {'above_block':above_block,'at_block':at_block,'above_bin':above_bin}
+    
+    
+#Extra credit
+def get_stack_waypoints(block_world, stack_world):
+    wp = get_waypoints(block_world, stack_world)
 
+    travel_z = max(block_world[2], stack_world[2]) + 0.20
+    wp["above_block"][2] = travel_z
+    wp["above_bin"][2] = travel_z
+
+    wp["at_block"] = [
+        block_world[0],
+        block_world[1],
+        block_world[2] + 0.02,
+    ]
+    wp["at_stack"] = [
+        stack_world[0],
+        stack_world[1],
+        stack_world[2] + 0.02,
+    ]
+    return wp
 
 # ============================================================
 # TASK 4: Gradient Descent IK (20 pts)
@@ -240,18 +260,109 @@ def pick_and_place(arm, block_world, bin_world):
 
 
 # ============================================================
-# MAIN — DO NOT MODIFY
+# TASK 6: Extra Credit
+# ============================================================
+TASK = "block_stack"  # or "pick_and_place"
+
+
+def stack_gripper(arm, closed):
+    targets = (
+        (0.30, 0.80, -0.58)
+        if closed
+        else (0.05, 0.00, -0.0523)
+    )
+
+    for finger in ("finger_1", "finger_2", "finger_middle"):
+        for joint, target in enumerate(targets, start=1):
+            motor = arm.robot.getDevice(f"{finger}_joint_{joint}")
+            motor.setVelocity(0.4)
+            motor.setPosition(target)
+
+    arm.wait(3.0)
+
+
+def block_stack(arm, robot):
+    order = ["GRAY_BLOCK", "GREEN_BLOCK", "BLUE_BLOCK", "RED_BLOCK"]
+
+    def get_node(name):
+        node = robot.getFromDef(name)
+        return node
+
+    blocks = [get_node(name) for name in order]
+    stack_zone = get_node("STACK_ZONE")
+
+    stack_gripper(arm, False)
+    arm.move_to(HOME)
+    arm.wait(1.0)
+    arm.set_speed(0.3)
+
+    stack = list(stack_zone.getPosition())
+
+    stack[2] = blocks[0].getPosition()[2]
+
+    def go(target):
+        q, ok, errors = gradient_descent_ik(
+            target,
+            arm.get_joint_positions(),
+            0.5,
+            15000,
+            1e-3,
+        )
+
+        distance = np.max(np.abs(q - arm.get_joint_positions()))
+        arm.move_to(q, wait_time=max(3.0, distance / 0.3 + 1.0))
+
+    for name, node in zip(order, blocks):
+        print(f"\nStacking {name}")
+
+        block = list(node.getPosition())
+        wp = get_stack_waypoints(block, stack)
+
+        stack_gripper(arm, False)
+        go(wp["above_block"])
+        go(wp["at_block"])
+        stack_gripper(arm, True)
+
+        go(wp["above_block"])
+
+  
+        go(wp["above_bin"])
+        go(wp["at_stack"])
+        arm.wait(0.5)
+
+        stack_gripper(arm, False)
+        go(wp["above_bin"])
+        arm.wait(1.0)
+
+   
+        stack[2] += 0.05
+        print(f"{name} placed.")
+
+    arm.set_speed(1.0)
+    print("Stacking sequence finished.")
+
+
+# ============================================================
+# MAIN
 # ============================================================
 def main():
     global ROBOT_POS
-    robot = Supervisor()
-    arm = UR5eInterface(robot)          
-    
-    ROBOT_POS = np.array(robot.getSelf().getField("translation").getSFVec3f())
-    block_world = list(robot.getFromDef("BLOCK").getField("translation").getSFVec3f())
-    bin_world   = list(robot.getFromDef("BIN").getField("translation").getSFVec3f())
 
-    pick_and_place(arm, block_world, bin_world)
+    robot = Supervisor()
+    arm = UR5eInterface(robot)
+    ROBOT_POS = np.array(robot.getSelf().getPosition())
+
+    if TASK == "block_stack":
+        block_stack(arm, robot)
+
+    elif TASK == "pick_and_place":
+        block = list(robot.getFromDef("BLOCK").getPosition())
+        bin_pos = list(robot.getFromDef("BIN").getPosition())
+        pick_and_place(arm, block, bin_pos)
+
+    else:
+        raise ValueError(f"Unknown TASK: {TASK}")
+
 
 if __name__ == "__main__":
     main()
