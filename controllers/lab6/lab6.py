@@ -222,8 +222,11 @@ def pick_and_place(arm, block_world, bin_world):
     wp = get_waypoints(block_world, bin_world)
 
     def go(target, q_start):
-        q, ok, errs = gradient_descent_ik(target, q_start, 0.5, 2000, 1e-3)
+        q, ok, errs = gradient_descent_ik(target, q_start, 2, 2000, 1e-3)
         print(f"IK -> {target}: converged={ok}, final err={errs[-1]:.4f} m")
+        total_iter = len(errs)
+        fk_out = forward_kinematics(q)
+        print(f"Joint angles -> {q}: , Forward Kinematics output -> {fk_out}, Total Iterations={total_iter}")
         arm.move_to(q)
         return q
 
