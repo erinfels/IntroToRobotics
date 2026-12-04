@@ -82,6 +82,7 @@ WRIST_STOW = math.pi - 0.3     # wrist yaw that tucks the gripper above the base
 # Add your own parameters (thresholds, gains, speeds, ...) here.
 # --- PART 1: mapping ---
 OCC_HITS = 4                   # a cell needs this many lidar hits to be an obstacle (Lab 5 threshold)
+LONE_HITS = 10                 # ... and a lone cell (no obstacle next to it) needs this many
 FREE_RANGE = 4.5               # [m] floor is marked free along downward rays only up to this range
 SEEN_MAX = 60000               # saturation for the uint16 voxel counters
 # --- PART 2: planning ---
@@ -97,6 +98,9 @@ STOP_MARGIN = 0.05             # [m] stop before the footprint gets this close t
 SLOW_GAP = 0.35                # [m] start slowing down when the predicted gap is below this
 TURN_MARGIN = 0.03             # [m] gap the footprint must keep when turning in place
 OBST_RANGE = 2.0               # [m] lidar points farther than this are ignored for the live checks
+GHOST_R = 0.70                 # [m] the lowest lidar rays graze the robot's own base edge and return
+GHOST_Z = 0.17                 # [m]   fake points between the floor and the base top (0.16 m) close to the
+                               #       robot: points lower than GHOST_Z within GHOST_R of the lidar are ignored
 extra_self_boxes = []          # more base-frame boxes (xmin, xmax, ymin, ymax, zmin, zmax) to ignore,
                                # e.g. a held object while carrying it (PART 5)
 
@@ -284,6 +288,14 @@ def to_world(pts, pose3d):
     return pts @ R.T + t
 
 
+def ghost_points(pts, z):
+    """True for base-frame points (N x 3) that are fake returns of rays grazing the robot's own base:
+    low above the floor (z = height above the floor, N) and close to the lidar. A real obstacle that low
+    was already mapped from farther away."""
+    r = np.hypot(pts[:, 0] - LIDAR_POS[0], pts[:, 1] - LIDAR_POS[1])
+    return (r < GHOST_R) & (z < GHOST_Z)
+
+
 def in_self(pts):
     """True for base-frame points (N x 3) that hit the robot itself: inside SELF_BOX (any height)
     or inside one of the extra_self_boxes (e.g. a carried object)."""
@@ -424,13 +436,26 @@ class VoxelMap:
         Watch out for points that hit the robot itself (SELF_BOX).
         EXTRA CREDIT: also count the hits per voxel in self.hits (3-D map).
         """
+        self.mark_swept(pose3d)
         if pts is None or len(pts) == 0:
             return
+        # Only count a scan if the robot moved (2 cm) or turned (2 deg) since the last counted one:
+        # the same scan from the same spot again is no new evidence, but it would let one bad
+        # return add up past the threshold while the robot stands still.
+        t0, R0 = pose3d
+        here = (t0[0], t0[1], math.atan2(R0[1, 0], R0[0, 0]))
+        last = getattr(self, '_last_counted', None)
+        if last is not None and math.hypot(here[0] - last[0], here[1] - last[1]) < 0.02 \
+                and abs(wrap(here[2] - last[2])) < math.radians(2):
+            return
+        self._last_counted = here
         pts = pts[~in_self(pts)]                       # drop the robot's own body (mast, gripper)
         w = to_world(pts, pose3d)
         t = pose3d[0]
         lidar_w = to_world(np.asarray([LIDAR_POS]), pose3d)[0]
         z = w[:, 2] - t[2]                             # height above the floor the robot stands on
+        keep = ~ghost_points(pts, z)                   # fake low points right around the robot
+        pts, w, z = pts[keep], w[keep], z[keep]
         ncell = self.ny * self.nx
 
         # --- obstacle evidence: every hit between the floor and the top of the robot, at any height
@@ -468,10 +493,40 @@ class VoxelMap:
             seen = np.bincount(fy[fok] * self.nx + fx[fok], minlength=ncell).reshape(self.ny, self.nx)
             self.free_count += (seen > 0)              # once per scan, however many rays crossed it
 
+    def mark_swept(self, pose3d, shrink=0.03):
+        """Remember the cells under the robot's footprint (shrunk by `shrink` m). The robot's body has
+        been there, so nothing below its top can be there: those cells are never obstacles."""
+        if not hasattr(self, 'swept'):
+            self.swept = np.zeros((self.ny, self.nx), bool)
+        t, R = pose3d
+        if not np.all(np.isfinite(t)):
+            return
+        iy, ix = self.cell(t[0], t[1])
+        k = int(0.4 / VOX) + 1
+        y0, x0 = max(0, iy - k), max(0, ix - k)
+        y1, x1 = min(self.ny, iy + k + 1), min(self.nx, ix + k + 1)
+        if y0 >= y1 or x0 >= x1:
+            return
+        cx = self.x0 + (np.arange(x0, x1) + 0.5) * VOX
+        cy = self.y0 + (np.arange(y0, y1) + 0.5) * VOX
+        dx, dy = cx[None, :] - t[0], cy[:, None] - t[1]
+        bx = R[0, 0] * dx + R[1, 0] * dy                 # world -> base frame (planar part)
+        by = R[0, 1] * dx + R[1, 1] * dy
+        xmin, xmax, ymin, ymax = ROBOT_FOOTPRINT
+        inside = (bx > xmin + shrink) & (bx < xmax - shrink) & (by > ymin + shrink) & (by < ymax - shrink)
+        self.swept[y0:y1, x0:x1] |= inside
+
     def occupied(self):
         """TODO: 2-D obstacle map (ny x nx, bool) from self.col_hits. Like the Lab 5 threshold:
         a few stray hits must not become obstacles."""
-        return self.col_hits >= OCC_HITS
+        occ = self.col_hits >= OCC_HITS
+        # a lone cell (no obstacle cell next to it) needs more evidence: real thin things (chair legs)
+        # are hit hundreds of times, a stray speck only a few times
+        nb = ndimage.convolve(occ.astype(np.uint8), np.ones((3, 3), np.uint8), mode='constant') - occ
+        occ &= ~((nb == 0) & (self.col_hits < LONE_HITS))
+        if hasattr(self, 'swept'):
+            occ &= ~self.swept                         # the robot drove there: not an obstacle
+        return occ
 
     def top(self):
         """Height [m] of the highest 3-D map voxel (with >= 2 hits) in each cell (ny x nx), or None
@@ -484,6 +539,8 @@ class VoxelMap:
     def free(self):
         """TODO: 2-D free-space map (ny x nx, bool). Cells never seen are unknown, not free."""
         seen = self.free_count > 0
+        if hasattr(self, 'swept'):
+            seen |= self.swept                         # the robot's own footprint was there
         # far from the robot the rays fan out and leave 1-cell gaps between them: close those
         seen |= ndimage.binary_closing(seen, structure=np.ones((3, 3), bool))
         return seen & ~self.occupied()
@@ -552,8 +609,11 @@ class Planner:
         self.d_occ = ndimage.distance_transform_edt(~self.occ) * VOX
         self.d_unk = ndimage.distance_transform_edt(~unknown) * VOX
         self.clear = np.minimum(self.d_occ, self.d_unk)
-        # the robot center may go where obstacles AND unknown space are r_lethal away
-        self.passable = self.free & (self.clear >= r_lethal)
+        # the robot center may go where obstacles AND unknown space are r_lethal away. Distances come
+        # in whole cells (0.30, 0.35 m, ...), so compare to the nearest cell (r_lethal - VOX/2): else
+        # 0.31 m would really mean 0.35 m and ~0.75 m doors would close. follow() still checks the
+        # real outline against the live lidar.
+        self.passable = self.free & (self.clear >= r_lethal - VOX / 2)
         # extra cost near obstacles: W_NEAR at r_lethal, falling (quadratically) to 0 at R_COMFORT,
         # so paths keep to the middle of doorways and corridors
         k = np.clip((R_COMFORT - self.clear) / max(R_COMFORT - r_lethal, 1e-3), 0.0, 1.0)
@@ -650,7 +710,7 @@ def obstacle_points(pts):
     # height above the floor with the base's roll and pitch taken out (row 2 of R = world z)
     z = pts @ stretch.pose3d()[1][2]
     r = np.hypot(pts[:, 0], pts[:, 1])
-    m = (z > FLOOR_Z) & (z < ROBOT_HEIGHT) & (r < OBST_RANGE)
+    m = (z > FLOOR_Z) & (z < ROBOT_HEIGHT) & (r < OBST_RANGE) & ~ghost_points(pts, z)
     return pts[m, 0], pts[m, 1]
 
 
@@ -742,7 +802,7 @@ def motion_ok(lidar, mapp, v, w, margin=STOP_MARGIN, horizon=(0.15, 0.3, 0.5, 0.
             m_fut = min(m_fut, float(footprint_dist(qx, qy).min()))
     ok = _gap_ok(g_now, g_fut, margin) and _gap_ok(m_now, m_fut, min(margin, 0.02))
     # the gap that matters for the speed: only if the robot is closing in on something
-    closing = min(g_fut if g_fut < g_now - 0.01 else 9.0, m_fut if m_fut < m_now - 0.01 else 9.0)
+    closing = min(g_fut if g_fut < g_now - 0.004 else 9.0, m_fut if m_fut < m_now - 0.004 else 9.0)
     return ok, closing
 
 
@@ -1332,12 +1392,48 @@ def save_map_pictures(obj=None):
         log('map pictures not written:', ex)
 
 
+def save_path_picture(target=(-1.72, -10.42), fname='path.png'):
+    """Save the map with a planned path from the robot to `target` (default: a far room)."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    plan()
+    goal = closest_reachable(*target)
+    if goal is None:
+        log('path picture: no reachable goal')
+        return
+    path = np.array(planner.path_to(*vmap.cell(*goal)))
+    occ = vmap.occupied()
+    img = np.full(occ.shape + (3,), 0.6)                    # gray = unknown
+    img[vmap.free_count > 0] = 1.0                          # white = free
+    img[vmap.free() & ~planner.passable] = (1.0, 0.8, 0.8)  # pink = inflated (robot center can't go)
+    img[occ] = 0.0                                          # black = obstacle
+    ext = [vmap.x0, vmap.x0 + vmap.nx * VOX, vmap.y0, vmap.y0 + vmap.ny * VOX]
+    fig, ax = plt.subplots(figsize=(8, 8))
+    ax.imshow(img, origin='lower', extent=ext)
+    ax.plot(path[:, 0], path[:, 1], '-', color='tab:blue', lw=2, label='planned path')
+    rx, ry, _ = stretch.pose()
+    ax.plot(rx, ry, 'o', color='red', ms=8, label='robot')
+    ax.plot(goal[0], goal[1], '*', color='tab:green', ms=14, label='goal')
+    ax.set_xlabel('x [m]')
+    ax.set_ylabel('y [m]')
+    ax.set_title(f'Planned path (inflation {R_LETHAL} m)')
+    ax.legend(loc='lower left')
+    fig.savefig(fname, dpi=120, bbox_inches='tight')
+    plt.close(fig)
+    log('saved', fname)
+
+
 # =====================================================================================
 # Main
 # =====================================================================================
 def main():
     """The mission: stow the arm, mapping tour, save + check the map, find the object, pick it
     (up to 3 tries), carry it to the goal stand and place it."""
+    # wait until the GPS and IMU give real numbers (they are NaN for the first step(s))
+    while not (np.all(np.isfinite(stretch.gps.getValues()))
+               and np.all(np.isfinite(stretch.imu.getRollPitchYaw()))):
+        step()
     stretch.set_gripper(0.0)
     stow()
     for _ in range(10):
@@ -1347,28 +1443,9 @@ def main():
     explore()
     save_maps()
     check_map()
-    for attempt in range(3):
-        viz['phase'] = 'looking for the object'
-        obj = detect_object()
-        if obj is None:
-            log('object not found in the map')
-            return
-        save_map_pictures(obj)
-        viz.update(obj=obj, phase='object found: going to grasp it')
-        if pick(obj):
-            break
-    else:
-        log('FAILED to pick the object')
-        return
-    viz.update(phase='carrying to the goal stand', obj=None)
-    if not place():
-        log('FAILED to place the object')
-        return
-    back_off(0.05)
-    viz.update(phase='done', path=None)
-    draw_map()
-    log(f'mission complete in {robot.getTime() / 60:.1f} min')
-
+    save_map_pictures()
+    save_path_picture()
+    # Parts 4-5 (Manan): put the object search / pick / place part of main() back here
 
 main()
 stretch.stop()
