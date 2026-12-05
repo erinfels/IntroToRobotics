@@ -1,4 +1,4 @@
-"""CSCI 3302 Lab 7 - Stretch 3: explore, map, find, pick and place.   (STARTER CODE)
+"""CSCI 3302 Lab 7 - Stretch 3: explore, map, find, pick and place.
 
 Mission
   1. Drive through the apartment (provided tour) and build a map with the 3-D lidar
@@ -9,21 +9,8 @@ Mission
   3. Plan a collision-free path to a grasp pose, line up the arm with the object and grasp it.
   4. Carry it to the goal stand and put it down on the green pad.
 
-Everything without a TODO is PROVIDED: read it, you should not need to change it.
-Every function with a TODO is yours. Each one stops the program with an AssertionError until you
-write it, so the error message tells you what to do next. The first one you will see is
-VoxelMap.occupied (the map display draws your map from the very first step). Work through the
-parts in order:
-  PART 1  VoxelMap.update, occupied, free                lidar map (Lab 5); 3-D map = extra credit
-  PART 2  Planner.update, from_robot, path_to             planning map + Dijkstra / A*
-  PART 3  obstacle_points, footprint_dist, follow,        path following (Lab 3 controller),
-          rotate_to, go_to                                obstacle checks, re-planning
-  PART 4  rect_fit, object_candidates, inspect_candidate  find the box and its pose in your map
-  PART 5  base_pose_for, choose_base_pose, dock_at,       inverse kinematics, pick and place
-          pick, place
-PROVIDED: the mapping tour (explore) drives through every room with your PART 2 + 3 code while
-your PART 1 map grows.
-The map display (top left of the 3-D view) shows your map while the robot runs.
+The controller maps during the apartment tour, verifies the map, fits the box from
+lidar returns, then uses a checked base and arm approach to deliver the box.
 
 Coordinate frames
   world : Webots ENU frame (x east, y north, z up). GPS gives the base origin, the IMU the yaw.
@@ -31,10 +18,12 @@ Coordinate frames
           The telescoping arm extends along -y (to the robot's RIGHT side).
 """
 import math
-import os
+from typing import NamedTuple
 
 import numpy as np
 from scipy import ndimage
+from scipy.optimize import least_squares
+from scipy.spatial import ConvexHull, QhullError
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
@@ -81,7 +70,8 @@ LIFT_TRAVEL = 0.22             # lift height while driving (gripper stowed, see 
 WRIST_STOW = math.pi - 0.3     # wrist yaw that tucks the gripper above the base
 # Add your own parameters (thresholds, gains, speeds, ...) here.
 # --- PART 1: mapping ---
-OCC_HITS = 4                   # a cell needs this many lidar hits to be an obstacle (Lab 5 threshold)
+OCC_HITS = 8                   # minimum total support for a column with scattered returns
+COHERENT_HITS = 5              # fewer hits suffice when they repeatedly land at the same height
 LONE_HITS = 10                 # ... and a lone cell (no obstacle next to it) needs this many
 FREE_RANGE = 4.5               # [m] floor is marked free along downward rays only up to this range
 SEEN_MAX = 60000               # saturation for the uint16 voxel counters
@@ -333,7 +323,7 @@ def wait(seconds, until=None):
 def open_gripper():
     """Open the gripper wide (~18 cm between the fingertips) and wait until it is open."""
     stretch.set_gripper(0.45)
-    wait(2.0, lambda: min(stretch.fingers_pos()) > 0.43)
+    return wait(2.0, lambda: min(stretch.fingers_pos()) > 0.42)
 
 
 def close_gripper():
@@ -344,17 +334,24 @@ def close_gripper():
     does not slip."""
     stretch.set_gripper(-0.25)
     last = stretch.fingers_pos()
+    steady = 0
     for _ in range(int(3.0 / (TIMESTEP / 1000))):
         step()
         cur = stretch.fingers_pos()
-        if max(abs(c - l) for c, l in zip(cur, last)) < 1e-4:
-            break
+        if max(abs(c - previous) for c, previous in zip(cur, last)) < 0.001:
+            steady += 1
+        else:
+            steady = 0
         last = cur
-    cur = stretch.fingers_pos()
-    for f, a in zip(stretch.fingers, cur):
-        f.setPosition(a - 0.03)
-    wait(0.5)
-    return min(cur) > -0.18          # fingers stopped on the object, not on each other
+        if steady >= 6:
+            break
+    held = steady >= 6 and min(last) > -0.18 and max(last) < 0.4
+    if held:
+        for f, angle in zip(stretch.fingers, last):
+            f.setPosition(angle - 0.04)
+        wait(0.35)
+        held = min(stretch.fingers_pos()) > -0.18
+    return held
 
 
 def move_arm(lift=None, arm=None, yaw=None, timeout=8.0):
@@ -379,7 +376,14 @@ def move_arm(lift=None, arm=None, yaw=None, timeout=8.0):
         if yaw is not None:
             ok &= abs(stretch.wrist_yaw() - yaw) < 0.02
         return ok
-    wait(timeout, done)
+    if wait(timeout, done):
+        return True
+    log('arm motion timed out; holding current pose')
+    stretch.set_lift(stretch.lift())
+    for i, motor in enumerate(stretch.arm_m):
+        motor.setPosition(stretch.sensors[f'joint_arm_l{i}'].getValue())
+    stretch.set_wrist(stretch.wrist_yaw())
+    return False
 
 
 # =====================================================================================
@@ -407,7 +411,7 @@ class VoxelMap:
     def cell(self, x, y):
         """World (x, y) [m] -> grid cell (row iy, column ix). Rows go with y, columns with x:
         array[iy, ix]. Check vmap.inside(iy, ix) before you index with it."""
-        return int((y - self.y0) / VOX), int((x - self.x0) / VOX)
+        return math.floor((y - self.y0) / VOX), math.floor((x - self.x0) / VOX)
 
     def inside(self, iy, ix):
         """True if cell (iy, ix) is inside the map."""
@@ -430,7 +434,7 @@ class VoxelMap:
         """Add one lidar scan to the map.
         pts = lidar points in the base frame (N x 3), pose3d = stretch.pose3d() of the same step.
 
-        TODO: like the Lab 5 map, every lidar hit is evidence for an obstacle. Update
+        Every lidar hit is evidence for an obstacle. Update
         self.col_hits (hits per cell, for obstacles between the floor and the top of the robot)
         and self.free_count (how often each floor cell was seen empty).
         Watch out for points that hit the robot itself (SELF_BOX).
@@ -517,9 +521,11 @@ class VoxelMap:
         self.swept[y0:y1, x0:x1] |= inside
 
     def occupied(self):
-        """TODO: 2-D obstacle map (ny x nx, bool) from self.col_hits. Like the Lab 5 threshold:
+        """2-D obstacle map (ny x nx, bool) from self.col_hits. Like the Lab 5 threshold:
         a few stray hits must not become obstacles."""
         occ = self.col_hits >= OCC_HITS
+        weak = (self.col_hits >= COHERENT_HITS) & ~occ
+        occ[weak] = (self.hits[weak] >= COHERENT_HITS).any(axis=1)
         # a lone cell (no obstacle cell next to it) needs more evidence: real thin things (chair legs)
         # are hit hundreds of times, a stray speck only a few times
         nb = ndimage.convolve(occ.astype(np.uint8), np.ones((3, 3), np.uint8), mode='constant') - occ
@@ -537,7 +543,7 @@ class VoxelMap:
         return np.where(strong.any(axis=2), (self.nz - np.argmax(strong[:, :, ::-1], axis=2)) * VOX, 0.0)
 
     def free(self):
-        """TODO: 2-D free-space map (ny x nx, bool). Cells never seen are unknown, not free."""
+        """2-D free-space map (ny x nx, bool). Cells never seen are unknown, not free."""
         seen = self.free_count > 0
         if hasattr(self, 'swept'):
             seen |= self.swept                         # the robot's own footprint was there
@@ -554,6 +560,7 @@ class VoxelMap:
 vmap = VoxelMap(MAP_BOUNDS)
 mapping = True                 # switched off while the arm is out (it would see itself)
 last_pts = None                # newest lidar scan (base frame)
+last_scan_pose = None          # sensor frame captured with last_pts
 
 
 def viz_tick():
@@ -570,12 +577,12 @@ def sense():
     If there is a new scan: keeps it in the global `last_pts` (base frame) and, unless mapping is
     switched off (global `mapping` = False, e.g. while the arm is out), adds it to the map with
     vmap.update(stretch.pose3d(), pts). Returns the new scan, or None."""
-    global last_pts
+    global last_pts, last_scan_pose
     pts = stretch.scan_points()
     if pts is not None:
-        last_pts = pts
+        last_pts, last_scan_pose = pts, stretch.pose3d()
         if mapping:
-            vmap.update(stretch.pose3d(), pts)
+            vmap.update(last_scan_pose, pts)
     viz_tick()
     return pts
 
@@ -591,9 +598,9 @@ class Planner:
         self.ny, self.nx = vmap.ny, vmap.nx
         self.dist = None
 
-    def update(self, r_lethal=R_LETHAL):
+    def update(self, r_lethal=R_LETHAL, blocked_cells=None):
         """Build the planning map from the current map (vmap.occupied() and vmap.free()).
-        TODO: compute and set
+        Sets
           self.passable  cells the robot's center may visit with obstacles r_lethal away
                          (ny x nx, bool). The provided code reads it (closest_reachable).
         The rest is yours to design. A planner usually also keeps, for example:
@@ -604,6 +611,9 @@ class Planner:
         self.r_lethal = r_lethal
         self.occ = self.m.occupied()
         self.free = self.m.free()
+        if blocked_cells is not None:
+            self.occ |= blocked_cells
+            self.free &= ~blocked_cells
         unknown = ~self.free & ~self.occ
         # distance [m] of every cell to the nearest obstacle / unknown cell
         self.d_occ = ndimage.distance_transform_edt(~self.occ) * VOX
@@ -630,6 +640,8 @@ class Planner:
             sb = (slice(dy, ny), slice(max(0, dx), nx - max(0, -dx)))          # neighbor b = a + (dy, dx)
             ia, ib, ca, cb = idx[sa], idx[sb], cost[sa], cost[sb]
             e = nodes[sa] & nodes[sb]
+            if dx and dy:
+                e &= nodes[sa[0], sb[1]] & nodes[sb[0], sa[1]]
             length = VOX * math.hypot(dy, dx)
             w = length * 0.5 * (ca[e] + cb[e])
             rows += [ia[e], ib[e]]
@@ -640,7 +652,7 @@ class Planner:
 
     def from_robot(self, x, y):
         """Shortest paths from the robot at world (x, y) to every cell (Dijkstra or A*).
-        TODO: set self.dist (ny x nx path costs, np.inf = unreachable), keep whatever path_to()
+        Sets self.dist (ny x nx path costs, np.inf = unreachable), keep whatever path_to()
         needs, and return self.dist.
         """
         iy, ix = self.m.cell(x, y)
@@ -669,7 +681,7 @@ class Planner:
         return self.dist
 
     def path_to(self, iy, ix):
-        """TODO: path from the robot to cell (row iy, column ix) as a list of world (x, y)
+        """Return a path from the robot to cell (row iy, column ix) as a list of world (x, y)
         points, or None if that cell cannot be reached."""
         if self.dist is None or not self.m.inside(iy, ix) or not np.isfinite(self.dist[iy, ix]):
             return None
@@ -688,12 +700,12 @@ class Planner:
 planner = Planner(vmap)
 
 
-def plan(r_lethal=R_LETHAL):
+def plan(r_lethal=R_LETHAL, blocked_cells=None):
     """Update the planning map from the current map and run your shortest-path search from the robot:
     planner.update(r_lethal) then planner.from_robot(x, y). After it, planner.passable and
     planner.dist (and whatever else your Planner.update sets) are up to date and
     planner.path_to(iy, ix) gives paths."""
-    planner.update(r_lethal)
+    planner.update(r_lethal, blocked_cells)
     rx, ry, _ = stretch.pose()
     planner.from_robot(rx, ry)
 
@@ -702,22 +714,25 @@ def plan(r_lethal=R_LETHAL):
 # PART 3: path following (pure pursuit) with 3-D lidar obstacle checks
 # =====================================================================================
 def obstacle_points(pts):
-    """TODO: x, y (base frame) of the lidar points (N x 3, base frame) that the robot could
+    """Return x, y (base frame) of the lidar points (N x 3, base frame) that the robot could
     hit while driving. Return two arrays (px, py)."""
     if pts is None or len(pts) == 0:
         return np.zeros(0), np.zeros(0)
     pts = pts[~in_self(pts)]
     # height above the floor with the base's roll and pitch taken out (row 2 of R = world z)
-    z = pts @ stretch.pose3d()[1][2]
+    pose3d = last_scan_pose if last_scan_pose is not None else stretch.pose3d()
+    z = pts @ pose3d[1][2]
     r = np.hypot(pts[:, 0], pts[:, 1])
     m = (z > FLOOR_Z) & (z < ROBOT_HEIGHT) & (r < OBST_RANGE) & ~ghost_points(pts, z)
     return pts[m, 0], pts[m, 1]
 
 
 def footprint_dist(px, py):
-    """TODO: distance of each point (base frame) to the robot's outline (ROBOT_FOOTPRINT);
+    """Return the distance of each point (base frame) to the robot's outline (ROBOT_FOOTPRINT);
     0 for points inside it. Return an array."""
     xmin, xmax, ymin, ymax = ROBOT_FOOTPRINT
+    if carrying:
+        xmax, ymax = 0.142, 0.211
     px, py = np.asarray(px, float), np.asarray(py, float)
     dx = np.maximum(np.maximum(xmin - px, px - xmax), 0.0)
     dy = np.maximum(np.maximum(ymin - py, py - ymax), 0.0)
@@ -745,9 +760,8 @@ class ObstacleTracker:
         if pts is None:
             return
         px, py = obstacle_points(pts)
-        x, y, th = stretch.pose()
-        c, s = math.cos(th), math.sin(th)
-        self.w = np.column_stack([x + c * px - s * py, y + s * px + c * py])
+        t, rotation = last_scan_pose
+        self.w = np.column_stack([px, py]) @ rotation[:2, :2].T + t[:2]
 
     def base(self, pose, r=1.2):
         """Obstacle points within r [m] of the robot, in the current base frame: (px, py)."""
@@ -772,10 +786,10 @@ def map_points(pose, r=0.8):
 def _gap_ok(now, future, margin):
     """A motion is safe if the predicted gap stays above margin, or at least does not shrink
     (so the robot may drive along / away from something it is already close to)."""
-    return future >= margin or future >= now - 0.004
+    return future >= margin or (future > 0.007 and future >= now - 0.002)
 
 
-def motion_ok(lidar, mapp, v, w, margin=STOP_MARGIN, horizon=(0.15, 0.3, 0.5, 0.8)):
+def motion_ok(lidar, mapp, v, w, margin=STOP_MARGIN, horizon=tuple(np.linspace(0.05, 0.8, 13))):
     """Check a drive command (v, w) against obstacle points (base frame): roll the robot forward
     for up to `horizon` seconds and look at the smallest footprint gap.
     lidar, mapp : (px, py) of the live lidar points and of the map cells near the robot.
@@ -785,9 +799,11 @@ def motion_ok(lidar, mapp, v, w, margin=STOP_MARGIN, horizon=(0.15, 0.3, 0.5, 0.
     mx, my = mapp
     keep = footprint_dist(mx, my) > 0          # map cells under the robot cannot get any closer
     mx, my = mx[keep], my[keep]
-    g_now = robust_min(footprint_dist(lx, ly))
-    m_now = float(footprint_dist(mx, my).min()) if len(mx) else 9.0
-    g_fut, m_fut = 9.0, 9.0
+    live_now = footprint_dist(lx, ly)
+    g_now = robust_min(live_now)
+    hard_now = live_now.min(initial=9.0)
+    m_now = footprint_dist(mx, my).min(initial=9.0)
+    g_fut, m_fut, hard_fut = 9.0, 9.0, 9.0
     for t in horizon:
         th = w * t
         if abs(w) < 1e-6:
@@ -796,11 +812,14 @@ def motion_ok(lidar, mapp, v, w, margin=STOP_MARGIN, horizon=(0.15, 0.3, 0.5, 0.
             dx, dy = v / w * math.sin(th), v / w * (1 - math.cos(th))
         c, s = math.cos(th), math.sin(th)
         qx, qy = c * (lx - dx) + s * (ly - dy), -s * (lx - dx) + c * (ly - dy)
-        g_fut = min(g_fut, robust_min(footprint_dist(qx, qy)))
+        live_gap = footprint_dist(qx, qy)
+        g_fut = min(g_fut, robust_min(live_gap))
+        hard_fut = min(hard_fut, live_gap.min(initial=9.0))
         if len(mx):
             qx, qy = c * (mx - dx) + s * (my - dy), -s * (mx - dx) + c * (my - dy)
             m_fut = min(m_fut, float(footprint_dist(qx, qy).min()))
-    ok = _gap_ok(g_now, g_fut, margin) and _gap_ok(m_now, m_fut, min(margin, 0.02))
+    ok = (_gap_ok(g_now, g_fut, margin) and _gap_ok(hard_now, hard_fut, 0.015)
+          and _gap_ok(m_now, m_fut, min(margin, VOX / 2)))
     # the gap that matters for the speed: only if the robot is closing in on something
     closing = min(g_fut if g_fut < g_now - 0.004 else 9.0, m_fut if m_fut < m_now - 0.004 else 9.0)
     return ok, closing
@@ -813,23 +832,31 @@ def turn_ok(lidar, mapp, direction, angle=0.3):
     mx, my = mapp
     keep = footprint_dist(mx, my) > 0
     mx, my = mx[keep], my[keep]
-    g_now = robust_min(footprint_dist(lx, ly))
-    m_now = float(footprint_dist(mx, my).min()) if len(mx) else 9.0
-    g_fut, m_fut = 9.0, 9.0
-    for a in np.linspace(0.05, angle, 6):
+    live_now = footprint_dist(lx, ly)
+    g_now = robust_min(live_now)
+    hard_now = live_now.min(initial=9.0)
+    m_now = footprint_dist(mx, my).min(initial=9.0)
+    g_fut, m_fut, hard_fut = 9.0, 9.0, 9.0
+    for a in np.linspace(0.0, angle, 8)[1:]:
         c, s = math.cos(direction * a), math.sin(direction * a)
-        g_fut = min(g_fut, robust_min(footprint_dist(c * lx + s * ly, -s * lx + c * ly)))
+        live_gap = footprint_dist(c * lx + s * ly, -s * lx + c * ly)
+        g_fut = min(g_fut, robust_min(live_gap))
+        hard_fut = min(hard_fut, live_gap.min(initial=9.0))
         if len(mx):
             m_fut = min(m_fut, float(footprint_dist(c * mx + s * my, -s * mx + c * my).min()))
-    return _gap_ok(g_now, g_fut, TURN_MARGIN) and _gap_ok(m_now, m_fut, 0.01)
+    return (_gap_ok(g_now, g_fut, TURN_MARGIN) and _gap_ok(hard_now, hard_fut, 0.015)
+            and _gap_ok(m_now, m_fut, VOX / 2))
 
 
 def robust_min(d, k=3):
-    """k-th smallest value of array d (9.0 if d has fewer than k values).
+    """k-th smallest gap, or the true minimum when there are fewer returns.
 
     Use it instead of d.min() for lidar distances: a real obstacle returns many rays, a single
     stray ray returns one, so robust_min ignores the k-1 closest outliers."""
-    return float(np.partition(d, k - 1)[k - 1]) if len(d) >= k else 9.0
+    if len(d) == 0:
+        return 9.0
+    rank = k - 1 if len(d) >= k else 0
+    return float(np.partition(d, rank)[rank])
 
 
 def gaps_front_rear(px, py):
@@ -841,26 +868,17 @@ def gaps_front_rear(px, py):
     return robust_min(d[px > ROBOT_FOOTPRINT[1] - 0.02]), robust_min(d[px < ROBOT_FOOTPRINT[0] + 0.02])
 
 
-def mark_obstacle(px, py):
-    """Write obstacle points (base frame, px, py arrays) into the map for sure, so the next plan
-    avoids them. Call it when follow() stops because something is too close.
-
-    Adds 1000 hits to vmap.col_hits in those cells (and to the 3-D map vmap.hits, but only if you
-    built one: without the extra credit, vmap.hits stays empty). Points outside the map are skipped."""
-    w = to_world(np.column_stack([px, py, np.zeros_like(px)]), stretch.pose3d())
-    has_3d = bool(vmap.hits.any())           # is there a 3-D map (extra credit)?
-    for qx, qy in w[:, :2]:
-        iy, ix = vmap.cell(qx, qy)
-        if not vmap.inside(iy, ix):
-            continue
-        vmap.col_hits[iy, ix] += 1000
-        if has_3d:
-            vmap.hits[iy, ix, 2] = min(60000, int(vmap.hits[iy, ix, 2]) + 1000)
+def mark_obstacle(blocked_cells, px, py):
+    """Record close lidar returns for replanning the current route."""
+    t, rotation = last_scan_pose
+    xy = np.column_stack((px, py)) @ rotation[:2, :2].T + t[:2]
+    iy, ix, valid = vmap._index(xy[:, 0], xy[:, 1])
+    blocked_cells[iy[valid], ix[valid]] = True
 
 
 def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
     """Drive along a list of world (x, y) points.
-    TODO: steer toward a point a bit ahead on the path (your Lab 3 controller works). Return
+    Steers toward a point a bit ahead on the path (your Lab 3 controller works). Return
     'reached' (within tol of the last point), 'blocked' (an obstacle is too close: stop before
     touching it) or 'timeout'. Call step() and sense() every iteration.
     """
@@ -943,35 +961,34 @@ def fresh_scan():
         pts = sense()
         if pts is not None:
             return pts
-    return last_pts
+    if last_scan_pose is None:
+        return None
+    position, rotation = stretch.pose3d()
+    last_position, last_rotation = last_scan_pose
+    if (np.linalg.norm(position - last_position) < 0.012
+            and np.linalg.norm(rotation - last_rotation) < 0.045):
+        return last_pts
+    return None
 
 
 def back_off(dist=0.12):
     """Recovery after a stop: drive straight back (or forward) by up to `dist` [m], toward the side
     with more room, stopping early if that side gets close too. Call it after follow() returned
     'blocked', before you plan again."""
-    gf, gr = gaps_front_rear(*obstacle_points(fresh_scan()))
-    if gr > 0.10 and gr >= gf:
-        v = -0.06
-    elif gf > 0.10:
-        v = 0.06
-    else:
-        log('recovery: boxed in, not moving')
+    if fresh_scan() is None:
         return
-    x0, y0, _ = stretch.pose()
-    t0 = robot.getTime()
-    while math.hypot(stretch.pose()[0] - x0, stretch.pose()[1] - y0) < dist and robot.getTime() - t0 < 4:
-        stretch.drive(v, 0.0)
-        step()
-        if sense() is not None:
-            gf, gr = gaps_front_rear(*obstacle_points(last_pts))
-            if (gr if v < 0 else gf) < 0.05:
-                break
-    stretch.stop()
+    pose = stretch.pose()
+    obs = ObstacleTracker()
+    choices = [v for v in (-0.06, 0.06)
+               if motion_ok(obs.base(pose), map_points(pose), v, 0.0)[0]]
+    if not choices:
+        log('recovery: boxed in, holding position')
+        return
+    drive_straight(math.copysign(dist, choices[0]), v=0.06)
 
 
 def rotate_to(theta, tol=0.01, time_limit=12.0):
-    """TODO: turn in place to the world heading theta [rad]."""
+    """Turn in place to the world heading theta [rad]."""
     obs = ObstacleTracker()
     t0 = robot.getTime()
     settled = 0
@@ -998,14 +1015,15 @@ def rotate_to(theta, tol=0.01, time_limit=12.0):
 
 
 def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
-    """TODO: plan with the current map and drive to world (x, y), then turn to theta if given.
+    """Plan with the current map and drive to world (x, y), then turn to theta if given.
     Handle a blocked path (the map changes as the robot drives). Return True if the robot got
     there, False otherwise. time_limit [s] is for each attempt."""
     giy, gix = vmap.cell(x, y)
+    blocked_cells = np.zeros((vmap.ny, vmap.nx), dtype=bool)
     for attempt in range(attempts):
         path = None
         for r in (R_LETHAL, R_TIGHT):           # the normal radius first, the tight one if needed
-            plan(r)
+            plan(r, blocked_cells)
             path = planner.path_to(giy, gix)
             if path is not None:
                 break
@@ -1023,16 +1041,15 @@ def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
                 return True
             if rotate_to(theta):
                 return True
-            back_off(0.08)                       # no room to turn: make some and try again
-            if rotate_to(theta):
-                return True
             res = 'blocked'
         if res == 'blocked':
-            # put what stopped us into the map for sure, back off and plan around it
+            # Preserve the live warning for retries without permanently recording
+            # a single scan's near-field artifacts in the apartment map.
             px, py = obstacle_points(fresh_scan())
-            near = footprint_dist(px, py) < 0.20
+            gap = footprint_dist(px, py)
+            near = (gap > 0.0) & (gap < 0.20)
             if near.sum() >= 3:
-                mark_obstacle(px[near], py[near])
+                mark_obstacle(blocked_cells, px[near], py[near])
             back_off()
         log(f'go_to: {res}, re-planning (attempt {attempt + 1}/{attempts})')
     stretch.stop()
@@ -1189,45 +1206,162 @@ def check_map():
 # PART 4: find the pick object in the map (pose = x, y, yaw of its long axis)
 # =====================================================================================
 def rect_fit(pts):
-    """TODO: minimum-area rectangle around 2-D points (N x 2).
-    Return (cx, cy, angle_of_long_axis in [0, pi), length, width)."""
-    assert False, 'TODO (PART 4): rect_fit is not implemented yet'
+    """Return the minimum-area rectangle as (cx, cy, long-axis yaw, length, width)."""
+    pts = np.unique(np.asarray(pts, dtype=float).reshape(-1, 2), axis=0)
+    if len(pts) == 0:
+        raise ValueError('rect_fit requires at least one point')
+    if len(pts) == 1:
+        return (*pts[0], 0.0, 0.0, 0.0)
+    try:
+        hull = pts[ConvexHull(pts).vertices]
+    except QhullError:
+        delta = pts[-1] - pts[0]
+        return (*(0.5 * (pts[0] + pts[-1])), math.atan2(delta[1], delta[0]) % math.pi,
+                float(np.linalg.norm(delta)), 0.0)
+    edges = np.roll(hull, -1, axis=0) - hull
+    angles = np.arctan2(edges[:, 1], edges[:, 0])
+    u = np.column_stack((np.cos(angles), np.sin(angles)))
+    v = np.column_stack((-u[:, 1], u[:, 0]))
+    pu, pv = hull @ u.T, hull @ v.T
+    lo_u, hi_u = pu.min(axis=0), pu.max(axis=0)
+    lo_v, hi_v = pv.min(axis=0), pv.max(axis=0)
+    du, dv = hi_u - lo_u, hi_v - lo_v
+    k = int(np.argmin(du * dv))
+    center = 0.5 * ((lo_u[k] + hi_u[k]) * u[k] + (lo_v[k] + hi_v[k]) * v[k])
+    yaw = angles[k] + (math.pi / 2 if dv[k] > du[k] else 0)
+    return (*center, yaw % math.pi, max(du[k], dv[k]), min(du[k], dv[k]))
 
 
 def object_candidates():
-    """TODO: world (x, y) of the places in the map that could be the pick object, most likely
-    first. (vmap.top() gives obstacle heights if you built the 3-D map, else None.)"""
-    assert False, 'TODO (PART 4): object_candidates is not implemented yet'
+    """Rank small components by footprint, vertical extent, isolation and lidar evidence."""
+    width, length, height = OBJECT_SIZE
+    occ = vmap.occupied()
+    labels, _ = ndimage.label(occ, structure=np.ones((3, 3), dtype=bool))
+    scored = []
+    for label, region in enumerate(ndimage.find_objects(labels), 1):
+        if max(s.stop - s.start for s in region) * VOX > 0.36:
+            continue
+        yy, xx = np.nonzero(labels[region] == label)
+        yy, xx = yy + region[0].start, xx + region[1].start
+        xy = np.column_stack(vmap.center(yy, xx))
+        cx, cy, _, long, short = rect_fit(xy)
+        if long > 0.28 or short > 0.18:
+            continue
+        counts = vmap.hits[yy, xx].sum(axis=0)
+        # A few high returns from pitched scans can blur a cell above the actual top.
+        robust_layers = np.flatnonzero(counts >= max(3, counts.sum() * 0.025))
+        # Voxel centers can spread or shrink the apparent sides by about a cell.
+        score = max(0.0, abs(long - length) - VOX) + max(0.0, abs(short - width) - VOX)
+        if len(robust_layers):
+            top = (robust_layers[-1] + 1) * VOX
+            if top > 0.42 or top < 0.12:
+                continue
+            score += 2.0 * abs(top - height) + (0.12 if robust_layers[0] > 2 else 0.0)
+        evidence = max(int(counts.sum()), int(vmap.col_hits[yy, xx].sum()))
+        score += 0.32 / (1 + math.log1p(evidence / 35))
+        scored.append((score, cx, cy))
+    return [(cx, cy) for _, cx, cy in sorted(scored)]
 
 
 def object_points(pts, guess, radius=0.16):
-    """Lidar points near a guessed object position, in the WORLD frame.
-
-    pts    : a scan (base frame, N x 3), e.g. fresh_scan()
-    guess  : world (x, y) of the object guess
-    radius : [m] keep points within this horizontal distance of the guess
-    Returns an M x 3 array of world points between 3 cm and 45 cm above the floor (the floor and
-    anything above the box are dropped)."""
-    w = to_world(pts, stretch.pose3d())
-    m = (np.hypot(w[:, 0] - guess[0], w[:, 1] - guess[1]) < radius) & (w[:, 2] > 0.03) & (w[:, 2] < 0.45)
+    """Return world-frame lidar hits near the candidate and above the floor."""
+    if pts is None:
+        return np.empty((0, 3))
+    pose3d = last_scan_pose if pts is last_pts else stretch.pose3d()
+    w = to_world(pts[~in_self(pts)], pose3d)
+    m = (np.linalg.norm(w[:, :2] - guess, axis=1) < radius) & (w[:, 2] > 0.04) & (w[:, 2] < 0.44)
     return w[m]
 
 
+def box_local(xy, center, yaw):
+    """Coordinates along and across the box's long axis."""
+    return np.column_stack(to_base_xy(xy[:, 0], xy[:, 1], (*center, yaw)))
+
+
+def box_residual(xy, center, yaw):
+    """Unsigned distance to a vertical face of the known box footprint."""
+    width, length, _ = OBJECT_SIZE
+    d = np.abs(box_local(xy, center, yaw)) - [length / 2, width / 2]
+    return np.linalg.norm(np.maximum(d, 0), axis=1) + np.maximum(-np.max(d, axis=1), 0)
+
+
+def fit_object(points, guess):
+    """Fit the known box to raw returns and require evidence along both axes."""
+    width, length, height = OBJECT_SIZE
+    if len(points) < 16:
+        return None
+    xy = points[:, :2]
+    # Give each small horizontal bin equal weight, even if a nearby face
+    # returned many more rays than the other faces.
+    bins, indices = np.unique(np.floor(xy / 0.008).astype(int), axis=0, return_index=True)
+    if len(bins) < 8:
+        return None
+    sample = xy[indices]
+    cx, cy, yaw, _, _ = rect_fit(sample)
+    seeds = [(np.array([cx, cy]), yaw), (np.asarray(guess), yaw)]
+    seeds.extend((np.asarray(guess), a) for a in np.arange(0, math.pi, math.pi / 12))
+    best = None
+    for center, angle in seeds:
+        center = np.clip(center, np.asarray(guess) - 0.073, np.asarray(guess) + 0.073)
+        fit = least_squares(
+            lambda p: box_residual(sample, p[:2], p[2]),
+            (*center, angle), bounds=([guess[0] - 0.074, guess[1] - 0.074, angle - 0.30],
+                                      [guess[0] + 0.074, guess[1] + 0.074, angle + 0.30]),
+            loss='soft_l1', f_scale=0.009, max_nfev=35)
+        cx, cy, yaw = fit.x
+        error = box_residual(xy, (cx, cy), yaw)
+        hits = points[error < 0.017]
+        if len(hits) < max(16, 0.65 * len(points)):
+            continue
+        local = box_local(hits[:, :2], (cx, cy), yaw)
+        extent = np.ptp(local, axis=0)
+        low, high = np.quantile(hits[:, 2], [0.05, 0.95])
+        if (extent[0] < length - 0.035 or extent[1] < width - 0.025
+                or high < height - 0.065 or high > height + 0.025 or high - low < 0.075):
+            continue
+        # A similar footprint that extends above the box is a leg, even when its
+        # lower returns agree with the template.
+        above = (points[:, 2] > height + 0.035) & (error < 0.022)
+        if np.count_nonzero(above) >= max(3, 0.07 * len(hits)):
+            continue
+        score = np.minimum(error, 0.04).mean()
+        if best is None or score < best[0]:
+            best = (score, (cx, cy, yaw % math.pi, hits))
+    return None if best is None else best[1]
+
+
 def inspect_candidate(cx, cy):
-    """TODO: decide whether the candidate at (cx, cy) is the pick object (OBJECT_SIZE).
-    Return (x, y, yaw, points) if it is, else None."""
-    assert False, 'TODO (PART 4): inspect_candidate is not implemented yet'
+    """Observe the candidate from separated, reachable viewpoints before accepting it."""
+    target = np.array([cx, cy])
+    views = []
+    plan()
+    for angle in np.arange(16) * math.pi / 8:
+        for radius in (0.63, 0.78, 0.95):
+            x, y = target + radius * np.array([math.cos(angle), math.sin(angle)])
+            iy, ix = vmap.cell(x, y)
+            if vmap.inside(iy, ix) and planner.passable[iy, ix] and np.isfinite(planner.dist[iy, ix]):
+                views.append((float(planner.dist[iy, ix]), angle, x, y))
+                break
+    scans, observed = [], []
+    for _, angle, x, y in sorted(views):
+        if any(abs(wrap(angle - previous)) < math.pi / 3 for previous in observed):
+            continue
+        observed.append(angle)
+        if go_to(x, y, math.atan2(cy - y, cx - x), tol=0.07, attempts=2, time_limit=45):
+            points = object_points(fresh_scan(), target)
+            if len(points):
+                scans.append(points)
+                found = fit_object(np.vstack(scans), target)
+                if found is not None and len(scans) >= 2:
+                    return found
+        if len(observed) >= 4:
+            break
+    return fit_object(np.vstack(scans), target) if scans else None
 
 
 def detect_object():
-    """Find the pick object: inspect your object_candidates() one by one with your
-    inspect_candidate() (the first 8 if you built the 3-D map, else all of them).
-
-    Returns (x, y, yaw, points) of the first candidate that is the object, or None."""
-    cands = object_candidates()
-    if vmap.top() is not None:
-        cands = cands[:8]                # with heights the box is among the first few
-    for cx, cy in cands:
+    """Inspect ranked map candidates until raw lidar confirms the box."""
+    for cx, cy in object_candidates():
         found = inspect_candidate(cx, cy)
         if found is not None:
             log(f'object found at ({found[0]:.3f}, {found[1]:.3f}), yaw {math.degrees(found[2]):.1f} deg')
@@ -1238,56 +1372,330 @@ def detect_object():
 # =====================================================================================
 # PART 5: manipulation - inverse kinematics (base pose + lift + arm) and pick and place
 # =====================================================================================
+# The wrist pivot and approximate collision envelopes come from Stretch3.proto.
+WRIST_PIVOT = (-0.0214, -0.145)
+PICK_LIFT = 0.025
+CARRY_LIFT = 0.55
+RELEASE_LIFT = PICK_LIFT + GOAL_PAD[2] + 0.016
+STAND_HALF_WIDTH = 0.25
+carrying = False
+
+
+class ArmPose(NamedTuple):
+    lift: float
+    extension: float = 0.0
+    yaw: float = 0.0
+
+
 def base_pose_for(target_xy, u, arm_ext):
-    """TODO: base pose (x, y, theta) that puts the grasp center on target_xy, with the arm
-    pointing along the world unit vector u and extended by arm_ext."""
-    assert False, 'TODO (PART 5): base_pose_for is not implemented yet'
+    """Return the base pose placing the gripper at target with its arm along u."""
+    ux, uy = u
+    theta = wrap(math.atan2(uy, ux) + math.pi / 2)
+    c, s = math.cos(theta), math.sin(theta)
+    gy = GRASP_Y0 - arm_ext
+    return target_xy[0] - (c * GRASP_X - s * gy), target_xy[1] - (s * GRASP_X + c * gy), theta
+
+
+def arm_poses(extension, placing):
+    """Joint poses before and after contact. Each move changes just one joint."""
+    if placing:
+        return (
+            (ArmPose(CARRY_LIFT, yaw=WRIST_STOW), ArmPose(CARRY_LIFT),
+             ArmPose(CARRY_LIFT, extension), ArmPose(RELEASE_LIFT, extension)),
+            (ArmPose(RELEASE_LIFT, extension), ArmPose(CARRY_LIFT, extension),
+             ArmPose(CARRY_LIFT), ArmPose(CARRY_LIFT, yaw=WRIST_STOW)),
+        )
+    return (
+        (ArmPose(LIFT_TRAVEL, yaw=WRIST_STOW), ArmPose(LIFT_TRAVEL),
+         ArmPose(PICK_LIFT), ArmPose(PICK_LIFT, extension)),
+        (ArmPose(PICK_LIFT, extension), ArmPose(0.17, extension), ArmPose(0.17),
+         ArmPose(CARRY_LIFT), ArmPose(CARRY_LIFT, yaw=WRIST_STOW)),
+    )
+
+
+def scene_for_arm(target, theta, placing=False, scan=None):
+    """Collect nearby obstacles, with separate exact geometry for the goal stand."""
+    iy, ix = vmap.cell(*target)
+    k = math.ceil(1.7 / VOX)
+    y0, x0 = max(0, iy - k), max(0, ix - k)
+    sy, sx = slice(y0, iy + k + 1), slice(x0, ix + k + 1)
+    grid = vmap.hits[sy, sx]
+    yy, xx, zz = np.nonzero(grid >= 3)
+    mx, my = vmap.center(yy + y0, xx + x0)
+    mapped = np.column_stack((mx, my, (zz + 0.5) * VOX))
+    if not vmap.hits.any():
+        # A 2-D-only map has no height information. Treat its occupied
+        # columns as solid until the live observations show the workspace.
+        yy, xx = np.nonzero(vmap.occupied()[sy, sx])
+        mx, my = vmap.center(yy + y0, xx + x0)
+        z = np.arange(FLOOR_Z, ROBOT_HEIGHT, VOX)
+        mapped = np.column_stack((np.repeat(mx, len(z)), np.repeat(my, len(z)), np.tile(z, len(mx))))
+    live = np.empty((0, 3)) if scan is None else to_world(scan[~in_self(scan)], last_scan_pose)
+    live = live[(live[:, 2] > FLOOR_Z) & (np.linalg.norm(live[:, :2] - target, axis=1) < 1.7)]
+
+    if placing:
+        def outside_stand(points, pad):
+            return ((np.abs(points[:, :2] - GOAL_PAD[:2]).max(axis=1) > STAND_HALF_WIDTH + pad)
+                    | (points[:, 2] > GOAL_PAD[2] + pad))
+
+        mapped = mapped[outside_stand(mapped, VOX / 2 + 0.008)]
+        live = live[outside_stand(live, 0.009)]
+        axis = np.linspace(-STAND_HALF_WIDTH, STAND_HALF_WIDTH, 21)
+        zz = np.r_[np.arange(0.0, GOAL_PAD[2], 0.025), GOAL_PAD[2]]
+        stand = np.stack(np.meshgrid(axis + GOAL_PAD[0], axis + GOAL_PAD[1], zz), axis=-1).reshape(-1, 3)
+        return ((mapped, VOX / 2), (live, 0.012), (stand, 0.008))
+
+    def outside_box(points, pad):
+        width, length, height = OBJECT_SIZE
+        local = np.abs(box_local(points[:, :2], target, theta - math.pi / 2))
+        return ((local[:, 0] > length / 2 + pad) | (local[:, 1] > width / 2 + pad)
+                | (points[:, 2] > height + pad))
+
+    # This exclusion is limited to the detected box. The fingers are supposed
+    # to touch it and it follows the gripper after capture.
+    return ((mapped[outside_box(mapped, VOX * 1.1)], VOX / 2),
+            (live[outside_box(live, 0.018)], 0.012))
+
+
+def arm_path_clear(base, scene, poses, loaded):
+    """Check the rail, wrist, fingers and payload throughout each joint move."""
+    bx, by, heading = base
+    clouds = []
+    for points, margin in scene:
+        near = points[np.hypot(points[:, 0] - bx, points[:, 1] - by) < 1.1]
+        x, y = to_base_xy(near[:, 0], near[:, 1], base)
+        clouds.append((x, y, near[:, 2], margin))
+
+    for start, end in zip(poses, poses[1:]):
+        delta = np.abs(np.subtract(end, start))
+        count = max(1, math.ceil((delta[0] + delta[1] + 0.36 * delta[2]) / 0.018))
+        for lift, extension, yaw in np.linspace(start, end, count + 1):
+            px, py = WRIST_PIVOT[0], WRIST_PIVOT[1] - extension
+            c, s = math.cos(yaw), math.sin(yaw)
+            for x, y, z, pad in clouds:
+                rail = ((x > -0.151 - pad) & (x < 0.004 + pad)
+                        & (y > py - 0.018 - pad) & (y < 0.11 + pad)
+                        & (z > lift + 0.141 - pad) & (z < lift + 0.264 + pad))
+                side = c * (x - px) + s * (y - py)
+                reach = s * (x - px) - c * (y - py)
+                body = ((np.abs(side) < 0.066 + pad) & (reach > -0.080 - pad)
+                        & (reach < 0.164 + pad) & (z > lift + 0.065 - pad)
+                        & (z < lift + 0.224 + pad))
+                finger_half_width = 0.073 if loaded else 0.125
+                fingers = ((np.abs(side) < finger_half_width + pad) & (reach > 0.145 - pad)
+                           & (reach < 0.306 + pad) & (z > lift + 0.083 - pad)
+                           & (z < lift + 0.153 + pad))
+                if np.any(rail | body | fingers):
+                    return False
+                if loaded:
+                    width, length, height = OBJECT_SIZE
+                    payload = ((np.abs(side) < width / 2 + pad + 0.009)
+                               & (np.abs(reach - (WRIST_PIVOT[1] - GRASP_Y0)) < length / 2 + pad + 0.009)
+                               & (z > lift - PICK_LIFT - pad)
+                               & (z < lift - PICK_LIFT + height + pad))
+                    if np.any(payload):
+                        return False
+    return True
 
 
 def choose_base_pose(target_xy, directions, arm_options=(0.25, 0.30, 0.20, 0.35, 0.15, 0.40, 0.45),
-                     check_sweep=True):
-    """TODO: best reachable, collision-free base pose to reach target_xy with the arm along one
-    of the unit vectors in directions. Return (cost, x, y, theta, arm_ext) or None."""
-    assert False, 'TODO (PART 5): choose_base_pose is not implemented yet'
+                     check_sweep=True, *, placing=False, excluded=()):
+    """Choose a reachable spot with room to turn and complete manipulation."""
+    plan()
+    ranked = []
+    for ux, uy in directions:
+        for extension in arm_options:
+            if not ARM_RANGE[0] <= extension <= ARM_RANGE[1]:
+                continue
+            x, y, theta = base_pose_for(target_xy, (ux, uy), extension)
+            key = (x, y, theta)
+            if key in excluded:
+                continue
+            iy, ix = vmap.cell(x, y)
+            if not vmap.inside(iy, ix) or not planner.passable[iy, ix]:
+                continue
+            cost = planner.dist[iy, ix]
+            if not np.isfinite(cost):
+                continue
+            px, py = map_points(key)
+            if (np.hypot(px, py) < R_SWING + 0.013).any():
+                continue
+            # Prefer some spare telescope travel for the final pose correction.
+            ranked.append((float(cost) + 0.8 * abs(extension - 0.28), *key, extension))
+    scenes = {}
+    for candidate in sorted(ranked):
+        _, x, y, theta, extension = candidate
+        if not check_sweep:
+            return candidate
+        if theta not in scenes:
+            scenes[theta] = scene_for_arm(target_xy, theta, placing)
+        before, after = arm_poses(extension, placing)
+        if (arm_path_clear((x, y, theta), scenes[theta], before, placing)
+                and arm_path_clear((x, y, theta), scenes[theta], after, not placing)):
+            return candidate
+    return None
 
 
 def drive_straight(dist, v=0.05):
-    """Drive the base straight along its current heading by `dist` [m] (negative = backward), at most
-    `v` [m/s], using the GPS to stop within ~4 mm. For the final few cm when docking."""
+    """Make the docking correction with the same live and mapped checks as navigation."""
     x0, y0, th0 = stretch.pose()
+    obs = ObstacleTracker()
     t0 = robot.getTime()
-    while robot.getTime() - t0 < 10:
-        x, y, th = stretch.pose()
-        err = dist - ((x - x0) * math.cos(th0) + (y - y0) * math.sin(th0))
-        if abs(err) < 0.004:
-            break
-        stretch.drive(float(np.clip(1.5 * err, -v, v)), 2.0 * wrap(th0 - th))
-        step()
-    stretch.stop()
-    wait(0.3)
+    try:
+        while robot.getTime() - t0 < 10:
+            step()
+            obs.update(sense())
+            pose = stretch.pose()
+            x, y, th = pose
+            err = dist - ((x - x0) * math.cos(th0) + (y - y0) * math.sin(th0))
+            if abs(err) < 0.005:
+                return True
+            speed = float(np.clip(1.5 * err, -v, v))
+            turn = 2.0 * wrap(th0 - th)
+            if not motion_ok(obs.base(pose), map_points(pose), speed, turn)[0]:
+                return False
+            stretch.drive(speed, turn)
+        return False
+    finally:
+        stretch.stop()
+        wait(0.25)
+
+
+def refine_dock_target(target, yaw, scan):
+    """Use visible box faces to correct translation along the measured axes."""
+    width, length, height = OBJECT_SIZE
+    points = object_points(scan, target, radius=0.13)
+    points = points[points[:, 2] <= height + 0.018]
+    local = box_local(points[:, :2], target, yaw)
+    half = np.array([length, width]) / 2
+    offsets = np.zeros(2)
+    for i in range(2):
+        face = (np.abs(np.abs(local[:, i]) - half[i]) < 0.024) & (np.abs(local[:, 1-i]) < half[1-i] - 0.009)
+        if face.sum() >= 4:
+            offsets[i] = np.clip(np.median(local[face, i] - np.sign(local[face, i]) * half[i]), -0.025, 0.025)
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.asarray(target) + np.array([[c, -s], [s, c]]) @ offsets
 
 
 def dock_at(target_xy, u, arm_ext, measure=False):
-    """TODO: drive to the base pose for target_xy and line up precisely.
-    Return the arm extension to use, or None if the robot could not get there."""
-    assert False, 'TODO (PART 5): dock_at is not implemented yet'
+    """Park the base and measure the required extension from the settled pose."""
+    x, y, theta = base_pose_for(target_xy, u, arm_ext)
+    if not go_to(x, y, theta, tol=0.029, attempts=3):
+        return None
+    target = np.asarray(target_xy)
+    scan = fresh_scan()
+    if scan is None:
+        return None
+    if measure:
+        target = refine_dock_target(target, theta - math.pi / 2, scan)
+    pose = stretch.pose()
+    tx, ty = to_base_xy(*target, pose)
+    if abs(tx - GRASP_X) > 0.06 or not drive_straight(tx - GRASP_X):
+        return None
+    scan = fresh_scan()
+    if scan is None:
+        return None
+    pose = stretch.pose()
+    tx, ty = to_base_xy(*target, pose)
+    extension = GRASP_Y0 - ty
+    if abs(tx - GRASP_X) > 0.013 or abs(wrap(pose[2] - theta)) > 0.025:
+        return None
+    if not ARM_RANGE[0] + 0.003 <= extension <= ARM_RANGE[1] - 0.003:
+        return None
+    before, after = arm_poses(extension, placing=not measure)
+    scene = scene_for_arm(target, pose[2], placing=not measure, scan=scan)
+    if not (arm_path_clear(pose, scene, before, loaded=not measure)
+            and arm_path_clear(pose, scene, after, loaded=measure)):
+        log('dock: arm or payload sweep blocked')
+        return None
+    return extension
 
 
 def stow(lift=LIFT_TRAVEL):
-    """Make the robot safe to drive: retract the arm, put the lift at `lift` [m] and tuck the
-    gripper above the base (WRIST_STOW). Waits until done."""
-    move_arm(lift=lift, arm=0.0)
-    move_arm(yaw=WRIST_STOW)
+    """Retract before changing the height or yaw."""
+    return move_arm(arm=0.0) and move_arm(lift=lift) and move_arm(yaw=WRIST_STOW)
+
+
+def tuck_empty_gripper():
+    """Close the empty fingers before rotating them past the mast."""
+    stretch.set_gripper(0.0)
+    return wait(1.5, lambda: max(abs(a) for a in stretch.fingers_pos()) < 0.03) and move_arm(yaw=WRIST_STOW)
+
+
+def execute_arm(poses):
+    """Execute the already-checked sequence with the base stopped."""
+    stretch.stop()
+    return all(move_arm(lift=p.lift, arm=p.extension, yaw=p.yaw) for p in poses)
 
 
 def pick(obj):
-    """TODO: pick up the object obj = (x, y, yaw, points). Return True if it is held."""
-    assert False, 'TODO (PART 5): pick is not implemented yet'
+    """Try both long-axis approach directions and retract the captured box."""
+    global mapping, carrying
+    x, y, yaw, _ = obj
+    target = (x, y)
+    u = (math.cos(yaw), math.sin(yaw))
+    directions = (u, (-u[0], -u[1]))
+    excluded = set()
+    for _ in range(5):
+        choice = choose_base_pose(target, directions, excluded=excluded)
+        if choice is None:
+            return False
+        _, bx, by, theta, extension = choice
+        excluded.add((bx, by, theta))
+        arm = dock_at(target, (math.sin(theta), -math.cos(theta)), extension, measure=True)
+        if arm is None:
+            continue
+        mapping = False
+        before, after = arm_poses(arm, placing=False)
+        if not execute_arm(before[1:2]) or not open_gripper() or not execute_arm(before[2:]):
+            return False
+        if close_gripper():
+            carrying = True
+            # Mask the box only after tucking it back over the base. Until then
+            # the base stays still and the arm uses the checked path.
+            if not execute_arm(after[1:]):
+                return False
+            extra_self_boxes.append((0.0, 0.128, 0.028, 0.206,
+                                     CARRY_LIFT - PICK_LIFT - 0.02,
+                                     CARRY_LIFT - PICK_LIFT + OBJECT_SIZE[2] + 0.02))
+            log('box grasped and stowed')
+            return True
+        if (not open_gripper() or not execute_arm(tuple(reversed(before[1:-1])))
+                or not tuck_empty_gripper()):
+            return False
+        mapping = True
+        log('grasp missed; trying another approach')
+    return False
 
 
 def place():
-    """TODO: put the held object on the green pad at GOAL_PAD. Return True when done."""
-    assert False, 'TODO (PART 5): place is not implemented yet'
+    """Carry the box to the pad, lower it, release and withdraw safely."""
+    global carrying
+    target = GOAL_PAD[:2]
+    # Align to the stand axes so the box and fingers have maximum edge clearance.
+    directions = ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0))
+    excluded = set()
+    for _ in range(5):
+        choice = choose_base_pose(target, directions, arm_options=(0.35, 0.40, 0.45, 0.49, 0.30, 0.25),
+                                  placing=True, excluded=excluded)
+        if choice is None:
+            return False
+        _, x, y, theta, extension = choice
+        excluded.add((x, y, theta))
+        arm = dock_at(target, (math.sin(theta), -math.cos(theta)), extension)
+        if arm is None:
+            continue
+        before, after = arm_poses(arm, placing=True)
+        if not execute_arm(before[1:]) or not open_gripper():
+            return False
+        carrying = False
+        extra_self_boxes.clear()
+        wait(0.45)
+        if not execute_arm(after[1:-1]) or not tuck_empty_gripper():
+            return False
+        log('box released over the green pad')
+        return True
+    return False
 
 
 # =====================================================================================
@@ -1435,7 +1843,8 @@ def main():
                and np.all(np.isfinite(stretch.imu.getRollPitchYaw()))):
         step()
     stretch.set_gripper(0.0)
-    stow()
+    if not stow():
+        return
     for _ in range(10):
         step()
         sense()
@@ -1445,9 +1854,32 @@ def main():
     check_map()
     save_map_pictures()
     save_path_picture()
-    # Parts 4-5 (Manan): put the object search / pick / place part of main() back here
+    viz['phase'] = 'detecting box'
+    obj = detect_object()
+    if obj is None:
+        viz['phase'] = 'box not confirmed'
+        log('mission stopped: no confirmed box')
+        return
+    viz['obj'] = obj
+    save_map_pictures(obj)
+    viz['phase'] = 'picking box'
+    if not pick(obj):
+        viz['phase'] = 'pickup stopped'
+        log('mission stopped: pickup could not be completed')
+        return
+    viz['phase'] = 'delivering box'
+    if not place():
+        viz['phase'] = 'delivery stopped'
+        log('mission stopped: delivery could not be completed')
+        return
+    viz['phase'] = 'mission complete'
+    log('mission complete')
 
-main()
-stretch.stop()
-while robot.step(TIMESTEP) != -1:
-    pass
+
+if __name__ == '__main__':
+    try:
+        main()
+    finally:
+        stretch.stop()
+    while robot.step(TIMESTEP) != -1:
+        viz_tick()

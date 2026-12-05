@@ -1,0 +1,195 @@
+\documentclass[10pt,letterpaper]{article}
+\usepackage[margin=0.78in,headsep=15pt,footskip=24pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype,amsmath,graphicx,booktabs,tabularx,caption,xcolor,fancyhdr}
+\definecolor{navy}{HTML}{19344A}
+\definecolor{muted}{HTML}{52616E}
+\definecolor{pending}{HTML}{964A22}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{muted} CSCI 3302 \enspace / \enspace Introduction to Robotics}
+\fancyhead[R]{\small\color{muted} Lab Group 10}
+\fancyfoot[R]{\small\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\setlength{\headheight}{15pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlength{\abovedisplayskip}{6pt}
+\setlength{\belowdisplayskip}{6pt}
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+
+% Edit these values after each run. For yaw use the long-axis angle in [0, 180).
+% A Webots z-axis rotation phi in radians corresponds to (90 + phi*180/pi) mod 180.
+% Save the pad screenshot as figures/on_pad.png; it will replace the box automatically.
+\newcommand{\trueA}{$(-8.000,\,-11.200,\,124.4^\circ)$}
+\newcommand{\estimateA}{$(-8.001,\,-11.196,\,123.7^\circ)$}
+\newcommand{\trueB}{$(-8.700,\,-3.900,\,98.6^\circ)$}
+\newcommand{\estimateB}{$(-8.705,\,-3.903,\,99.8^\circ)$}
+\newcommand{\trueC}{$(-1.400,\,-9.900,\,147.3^\circ)$}
+\newcommand{\estimateC}{$(-1.396,\,-9.902,\,146.9^\circ)$}
+\newcommand{\graspA}{Yes}
+\newcommand{\graspB}{No}
+\newcommand{\graspC}{No}
+\newcommand{\timeA}{551.9}
+\newcommand{\timeB}{430.2}
+\newcommand{\timeC}{457.9}
+\newcommand{\collisionsA}{0}
+\newcommand{\collisionsB}{0}
+\newcommand{\collisionsC}{0}
+\newcommand{\finalA}{$(-9.540,\,-7.484,\,0.565)$}
+\newcommand{\finalB}{$(-8.700,\,-3.900,\,0.125)$}
+\newcommand{\finalC}{$(-1.400,\,-9.900,\,0.125)$}
+
+\begin{document}
+
+{\LARGE\bfseries\color{navy} Lab 7: Navigation and Manipulation}\par
+{\color{muted} Leo Heuring, Manan Kothari, and Erin Fels}\par
+\vspace{3pt}
+The Stretch 3 maps a furnished apartment, estimates the pose of a red box from lidar, and uses that estimate to plan a grasp and deliver the box to a green pad.
+
+\section{Mapping}
+
+\textbf{Occupancy and noise.}
+We use a 5\,cm grid. The final controller marks a column occupied after eight lidar hits in total, or five hits in the same height voxel. The second rule preserves weak but consistent returns from surfaces such as tabletops. An isolated cell still needs ten hits. After the first scan, the controller counts a new scan for the map after the robot moves at least 2\,cm or turns at least $2^\circ$ since the previous counted scan. This limits repeated evidence from one view. Self-returns are discarded, downward rays mark observed free space, and an interior mask of the footprint the robot actually swept suppresses false obstacles along its route.
+
+\textbf{Comparison with Lab 5.}
+Lab 5 used a single horizontal lidar slice. The Stretch has 16 layers, so this lab projects returns from 6\,cm up to 1.5\,m into a planar map and also retains hits in 5\,cm voxels. The projected map captures chair seats, tabletops, and the bed, which the mast could hit even when the floor below is clear.
+
+\textbf{Pose and threshold sensitivity.}
+We transform each scan with the full pose, including roll and pitch. A $1^\circ$ pitch error shifts a return 5\,m away by about 8.7\,cm vertically, enough to put a floor return above the 6\,cm obstacle cutoff. A one-hit threshold would promote individual noisy or mixed-depth returns to obstacles. Planner inflation then spreads each false occupied cell into a much larger excluded region.
+
+\textbf{Map check.}
+The recorded default run passed the following checks at 400.4\,s of simulation time.
+{\small
+\begin{verbatim}
+MAP CHECK PASSED
+  [PASS] coverage   88.8 m^2 free floor (need >= 65)
+  [PASS] obstacles  17/17 known obstacles in the map
+  [PASS] free path  0 tour waypoints with a (fake) obstacle within 15 cm
+  [PASS] noise      4 lone specks (allowed 25)
+  [PASS] planning   12/12 tour rooms reachable with your planner
+\end{verbatim}
+}
+\begin{center}
+\begin{minipage}[t]{0.485\linewidth}
+\centering
+\includegraphics[width=\linewidth,height=2.45in,keepaspectratio]{figures/map.png}
+\captionof{figure}{2-D occupancy map. White is observed free space, black is occupied, and gray is unknown. The magenta annotation shows the box estimate.}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.485\linewidth}
+\centering
+\includegraphics[width=\linewidth,height=2.45in,keepaspectratio]{figures/map3d.png}
+\captionof{figure}{3-D lidar map for extra credit. Color denotes obstacle height.}
+\end{minipage}
+\end{center}
+
+\clearpage
+\section{Navigation}
+
+\textbf{Inflation and planning.}
+We inflate both occupied and unknown space. The usual lethal radius is 0.31\,m, with 0.27\,m available for replanning in tight passages. We compare the distance between cell centers with the requested radius minus half a grid cell. On the 5\,cm grid, rounding the nominal radius upward to 0.35\,m closed off some doorways. The planner uses Dijkstra's algorithm on an eight-connected grid. Diagonal edges require both adjacent orthogonal cells to be passable.
+
+For clearance $d$, lethal radius $r$, and comfort distance 0.60\,m, the traversal cost multiplier is
+\[
+  c(d)=1+6k(d)^2,
+  \qquad
+  k(d)=\operatorname{clip}\!\left(\frac{0.60-d}{0.60-r},\,0,\,1\right).
+\]
+Each graph edge costs its length times the average of the multipliers at its endpoints. Routes therefore favor the middle of corridors and doorways.
+
+\textbf{Path following and obstacle checks.}
+The pure-pursuit controller selects the next path point at least 0.35\,m away and steers toward it. If the heading error exceeds 0.65\,rad, it checks whether it can turn in place or use a slow forward arc. During motion it compares predicted footprints with nearby mapped cells and live lidar returns below 1.5\,m. It slows as clearance shrinks, stops on a blocked motion, and tries recovery and replanning. While carrying the box, the footprint includes the stowed load.
+
+\textbf{Failure and correction.}
+One tour completed in 415.8\,s of simulation time but failed the free-path check near $(-5.18,-4.72)$\,m. The two flagged columns held five and seven lidar hits, with at most four in any one voxel. Neither met the revised evidence rule. Recovery scans are also scoped to the current route, where they can affect replanning immediately. The saved-data check passed all five tests after the change. The live stopping checks remain active.
+
+\begin{center}
+\includegraphics[width=0.88\linewidth,height=4.55in,keepaspectratio]{figures/path.png}
+\captionof{figure}{Example route to a far room on the saved apartment map. The blue line follows the Dijkstra route. Pink cells are within the inflated exclusion area.}
+\end{center}
+
+\clearpage
+\section{Object detection}
+
+\textbf{Candidate selection.}
+The detector labels connected components of the occupied map and ranks compact components by their footprint, height, and lidar evidence. The target is a $0.06\times0.14\times0.25$\,m box. Height helps distinguish it from furniture with a similar footprint. The robot then moves to reachable viewpoints around a candidate and transforms the nearby raw lidar points to world coordinates.
+
+\textbf{Pose estimation.}
+A convex-hull minimum-area rectangle gives an initial center and long-axis direction. The controller refines the center and yaw with a robust fit to the vertical faces of a rectangle of known size. It checks horizontal extent along both axes, vertical extent, and the fraction of returns near the fitted faces. Comparing returns from separated viewpoints reduces ambiguity when one face is partly occluded. The pose comes from lidar geometry, so changing the box location or rotation requires no new controller coordinates.
+
+\begin{center}
+\begin{tabularx}{0.98\linewidth}{@{}lXX@{}}
+\toprule
+Placement & True $(x,y,\psi)$ & Estimated $(x,y,\psi)$ \\
+\midrule
+1. Default & \trueA & \estimateA \\
+2 & \trueB & \estimateB \\
+3 & \trueC & \estimateC \\
+\bottomrule
+\end{tabularx}
+\captionof{table}{Box poses. Positions are in metres and $\psi$ is the long-axis yaw in degrees, modulo $180^\circ$. Estimated poses come from the controller console.}
+\end{center}
+
+\section{Inverse kinematics and grasp}
+
+Let $\mathbf p=(p_x,p_y)$ be the target grasp center in world coordinates and $e$ be the telescope extension. The gripper center in the base frame is
+\[
+  \mathbf g(e) = \begin{bmatrix} -0.0213 \\ -0.4148-e \end{bmatrix}\ \mathrm{m},
+  \qquad z_g = 0.1145 + \ell,
+\]
+where $\ell$ is the lift position in metres. The arm points along the base's negative $y$-axis. For a desired world direction $\mathbf u=(\cos\psi,\sin\psi)$, the base heading and translation are
+\[
+  \theta = \operatorname{atan2}(u_y,u_x)+\frac{\pi}{2},
+  \qquad
+  \begin{bmatrix}x_b\\y_b\end{bmatrix}
+  =\mathbf p -
+  \begin{bmatrix}\cos\theta&-\sin\theta\\\sin\theta&\cos\theta\end{bmatrix}
+  \mathbf g(e).
+\]
+Both $\mathbf u$ and $-\mathbf u$ align the arm with the 14\,cm side, so the fingers close across the 6\,cm width. We evaluate both approach directions and several extensions against reachability, turning clearance, and the swept volume of the arm and payload.
+
+At the dock, live lidar refines the grasp center. After a small longitudinal correction, we transform the target into the settled base frame and solve $e=-0.4148-p_y^{\mathrm{base}}$. At pickup, a 0.025\,m lift places the grasp center about 0.140\,m above the floor. The gripper closes, the arm raises the box and retracts, and the wrist tucks the load for travel. At the stand, the robot checks clearance before extending and lowering over the pad. The release lift is $0.025+0.444+0.016=0.485$\,m, which gives the box about 16\,mm of clearance above the nominal pad surface at release. Per-placement grasp outcomes are recorded in Table~2.
+
+\clearpage
+\section{Results}
+
+\begin{center}
+\begin{tabularx}{0.98\linewidth}{@{}lcccX@{}}
+\toprule
+Placement & Grasp held & Time (s) & Collisions & Final box center $(x,y,z)$ in m \\
+\midrule
+1. Default & \graspA & \timeA & \collisionsA & \finalA \\
+2 & \graspB & \timeB & \collisionsB & \finalB \\
+3 & \graspC & \timeC & \collisionsC & \finalC \\
+\bottomrule
+\end{tabularx}
+\captionof{table}{End-to-end Webots results. Time is measured from simulator reset. Position is the box center at the end of the trial. The nominal green pad center is $(-9.55,-7.50,0.444)$\,m at the top surface.}
+\end{center}
+
+All three trials passed the map check and detected the box. Horizontal pose error was at most 6\,mm, and long-axis yaw error was at most $1.3^\circ$. The default trial delivered the box upright. In trials 2 and 3, the grasp planner returned no feasible approach and the mission stopped before pickup. The monitor recorded zero unintended robot contact episodes across the three trials. We measured final box centers and checked robot contacts every 32\,ms in separate Webots test copies. We excluded ordinary floor contacts and intentional finger--box contacts. The instrumented default run reproduced the video timing and pose estimate. In the video, the controller detected the box at 467.4\,s, confirmed the grasp at 491.5\,s, and completed delivery at 551.9\,s. Figure~4 shows the box after release.
+
+\begin{center}
+\IfFileExists{figures/on_pad.png}{%
+  \includegraphics[width=0.62\linewidth,trim={340bp 293bp 350bp 150bp},clip]{figures/on_pad.png}%
+  \hfill
+  \includegraphics[width=0.34\linewidth,trim={549bp 507bp 1050bp 521bp},clip]{figures/on_pad.png}%
+}{%
+  \setlength{\fboxsep}{0pt}%
+  \fcolorbox{muted!45}{muted!4}{%
+    \begin{minipage}[c][2.35in][c]{0.92\linewidth}
+    \centering\color{pending}\textbf{Screenshot pending}\\[4pt]
+    \small Save the settled box screenshot as \texttt{figures/on\_pad.png}.
+    \end{minipage}}%
+}
+\captionof{figure}{Default run after delivery. The overview and close-up come from the same frame of the complete run recording.}
+\end{center}
+
+\section{Individual contributions}
+
+\begin{description}
+  \item[Leo Heuring] Implemented Parts 1--3, covering mapping, planning, and path following, and contributed to the report.
+  \item[Manan Kothari] Implemented Parts 4--5, covering object detection and pick-and-place, and contributed to the report.
+  \item[Erin Fels] Set up the report and contributed to the writing. She missed two weeks due to an academic competition and a conference.
+\end{description}
+
+\end{document}
